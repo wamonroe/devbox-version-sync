@@ -17,7 +17,8 @@
 #                                               only that one (or fail if there's none).
 #   devbox-version-sync info PACKAGE            Mode, policy, version and files, as JSON.
 #   devbox-version-sync update PACKAGE...       Move each package to the newest version
-#                                               its policy allows and update its files.
+#                                               its policy allows, update its files and
+#                                               run its generate command.
 #                                               Prints what changed, as JSON. With
 #                                               DEVBOX_VERSION_SYNC_STATUS_FILE set, also
 #                                               appends "package<TAB>status" lines to it:
@@ -33,7 +34,9 @@
 #   devbox-version-sync upgrade PACKAGE [VERSION]
 #                                               Move to VERSION (a version or series, e.g.
 #                                               "4.1"; default the newest), whatever the
-#                                               policy. Prints what changed, as JSON.
+#                                               policy, update its files and run its
+#                                               generate command. Prints what changed, as
+#                                               JSON.
 #   devbox-version-sync describe bump|upgrade FILE
 #                                               Pull request title, body and paths for an
 #                                               update or upgrade result, as JSON.
@@ -53,10 +56,12 @@ status_file=${DEVBOX_VERSION_SYNC_STATUS_FILE:-}
 # What Devbox resolved PACKAGE@SPEC to in this run ("key<TAB>version", "-" if
 # nothing), so stepping through release series resolves each spec once.
 resolve_cache=$(mktemp)
-trap 'rm -f "$resolve_cache"' EXIT
+# devbox.json and devbox.lock as they were before a generate command.
+generate_backup=$(mktemp -d)
+trap 'rm -f "$resolve_cache"; rm -rf "$generate_backup"' EXIT
 setup_ruby_url=${DEVBOX_VERSION_SYNC_SETUP_RUBY_URL:-https://raw.githubusercontent.com/ruby/setup-ruby/v1/ruby-builder-versions.json}
 
-tool_keys='["name", "package", "auto", "majors", "group", "checks", "after_update", "files"]'
+tool_keys='["name", "package", "auto", "majors", "group", "checks", "after_update", "generate", "files"]'
 file_keys='["path", "match", "replace", "parts"]'
 
 die() {
@@ -175,6 +180,36 @@ checks_of() {
   local entry
   entry=$(tool "$1")
   jq -r '.checks // [] | .[]' <<<"$entry"
+}
+
+generate_run() {
+  local entry
+  entry=$(tool "$1")
+  jq -r '.generate.run // empty' <<<"$entry"
+}
+
+generate_paths() {
+  local entry
+  entry=$(tool "$1")
+  jq -r '.generate.paths // [] | .[]' <<<"$entry"
+}
+
+# Prints what's wrong with the package's generate setting, a line each.
+generate_problems() {
+  local entry
+  entry=$(tool "$1")
+  jq -r '
+    if has("generate") | not then empty
+    elif (.generate | type) != "object" then "generate must be an object with \"run\" and \"paths\""
+    else .generate
+      | (keys - ["run", "paths"] | .[] | "unknown generate key \"\(.)\""),
+        (if (.run | type) == "string" and (.run | test("\\S")) then empty
+         else "generate needs \"run\", a command" end),
+        (if (.paths | type) == "array" and (.paths | length) > 0
+            and all(.paths[]; type == "string" and test("^[^-:/\\s][^\\n]*$") and (split("/") | index("..") | not))
+         then empty
+         else "generate needs \"paths\", the files or folders it writes, relative to the project root" end)
+    end' <<<"$entry"
 }
 
 # --- Policy -----------------------------------------------------------------
@@ -561,15 +596,16 @@ result_json() {
   mapfile -t paths < <(changed_paths "$pkg" "$changed")
   jq -nc --arg package "$pkg" --arg name "$(display_name "$pkg")" \
     --arg from "$from" --arg to "$to" --arg from_spec "$from_spec" --arg to_spec "$to_spec" \
-    --arg after "$(tool_field "$pkg" after_update)" \
+    --arg after "$(tool_field "$pkg" after_update)" --arg generate "$(generate_run "$pkg")" \
     '{package: $package, name: $name, from: $from, to: $to, from_spec: $from_spec, to_spec: $to_spec,
-      after_update: (if $after == "" then null else $after end), paths: $ARGS.positional}' --args "${paths[@]}"
+      after_update: (if $after == "" then null else $after end),
+      generate: (if $generate == "" then null else $generate end), paths: $ARGS.positional}' --args "${paths[@]}"
 }
 
 # --- Commands ---------------------------------------------------------------
 
 check_package() {
-  local pkg=$1 auto version check bad=0 path value parts expected
+  local pkg=$1 auto version check problem bad=0 path value parts expected
   auto=$(policy "$pkg")
   version=$(locked "$pkg")
   case $(majors_of "$pkg") in
@@ -588,6 +624,10 @@ check_package() {
   while IFS= read -r check; do
     valid_check "$check" || { echo "error: $pkg: unknown check '$check' (use docker:IMAGE, url:URL or setup-ruby)" >&2; bad=1; }
   done < <(checks_of "$pkg")
+  while IFS= read -r problem; do
+    echo "error: $pkg: $problem" >&2
+    bad=1
+  done < <(generate_problems "$pkg")
   local i=0 versions
   versions=$(file_versions "$pkg")
   while IFS=$'\t' read -r path value parts; do
@@ -672,7 +712,7 @@ follows() {
 
 cmd_info() {
   local pkg=$1 files auto version
-  mapfile -t files < <(file_paths "$pkg")
+  mapfile -t files < <(file_paths "$pkg"; generate_paths "$pkg")
   auto=$(policy "$pkg")
   version=$(locked "$pkg")
   jq -nc --arg package "$pkg" --arg name "$(display_name "$pkg")" --arg mode "$(mode_of "$pkg")" \
@@ -737,20 +777,48 @@ update_one() {
   result_json "$pkg" "$from" "$target" "$spec" "$(spec_of "$pkg")" "$changed"
 }
 
-# Prints the paths a change touched: devbox.json if it changed, devbox.lock, the files.
+# Prints the paths a change touched: devbox.json if it changed, devbox.lock,
+# the files and what the generate command writes.
 changed_paths() {
   if [[ -n $2 ]]; then echo "$2"; fi
   echo "$lockfile"
   file_paths "$1"
+  generate_paths "$1"
+}
+
+# Runs the generate commands of the packages in a result, once each, with every
+# package already at its new version. Their output goes to stderr, since stdout
+# is the result.
+run_generate() {
+  local result=$1 pkg command path ran=$'\n'
+  while IFS= read -r pkg; do
+    command=$(generate_run "$pkg")
+    [[ -n $command ]] || continue
+    if [[ $ran != *$'\n'"$command"$'\n'* ]]; then
+      log "$pkg: running $command"
+      # `devbox run` can rewrite devbox.lock, which goes in the pull request.
+      # Only this script's changes to it should.
+      cp "$devbox_json" "$lockfile" "$generate_backup/"
+      bash -euo pipefail -c "$command" </dev/null >&2 || die "$pkg: '$command' failed"
+      cp "$generate_backup/$devbox_json" "$devbox_json"
+      cp "$generate_backup/$lockfile" "$lockfile"
+      ran+=$command$'\n'
+    fi
+    while IFS= read -r path; do
+      [[ -e $path ]] || die "$pkg: '$command' ran, but there's no $path"
+    done < <(generate_paths "$pkg")
+  done < <(jq -r '.[].package' <<<"$result")
 }
 
 cmd_update() {
-  local pkg results=""
+  local pkg result results=""
   (($# > 0)) || die "update needs at least one package"
   for pkg in "$@"; do
     results+=$(update_one "$pkg")$'\n'
   done
-  jq -cs . <<<"$results"
+  result=$(jq -cs . <<<"$results")
+  run_generate "$result"
+  echo "$result"
 }
 
 upgrade_available() {
@@ -774,7 +842,7 @@ upgrade_available() {
 }
 
 cmd_upgrade() {
-  local pkg=$1 requested=${2:-} name mode spec current target failure new_spec changed
+  local pkg=$1 requested=${2:-} name mode spec current target failure new_spec changed result
   name=$(display_name "$pkg")
   policy "$pkg" >/dev/null
   mode=$(mode_of "$pkg")
@@ -810,8 +878,9 @@ cmd_upgrade() {
   changed=$(move_to "$pkg" "$new_spec" "$target")
   apply_files "$pkg" "$target"
   check_package "$pkg" >&2
-  # shellcheck disable=SC2046
-  result_json "$pkg" "$current" "$target" "$spec" "$new_spec" "$changed" | jq -cs .
+  result=$(result_json "$pkg" "$current" "$target" "$spec" "$new_spec" "$changed" | jq -cs .)
+  run_generate "$result"
+  echo "$result"
 }
 
 cmd_describe() {
@@ -821,6 +890,7 @@ cmd_describe() {
     def sentence: if length <= 2 then join(" and ") else (.[:-1] | join(", ")) + " and " + .[-1] end;
     def code: "`\(.)`";
     (map(.after_update // empty | select(. != "")) | unique) as $after
+    | (map(.generate // empty) | unique) as $generate
     | ([.[].paths[]] | to_entries | unique_by(.value) | sort_by(.key) | map(.value)) as $paths
     | {
         title: ((if $kind == "upgrade" then "Upgrade " else "Bump " end)
@@ -844,6 +914,10 @@ cmd_describe() {
           "",
           ($paths[] | "- \(code)"),
           "",
+          (if ($generate | length) > 0 then
+             "Includes the output of \($generate | map(code) | sentence), run with the new \(if length == 1 then "version" else "versions" end).",
+             ""
+           else empty end),
           (if $kind == "upgrade" then
              "Before merging:",
              "",

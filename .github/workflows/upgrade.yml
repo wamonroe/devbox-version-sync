@@ -2,7 +2,8 @@ name: Devbox Version Upgrade
 
 # Reusable workflow. Moves one package in the caller's config beyond its
 # automatic update policy (e.g. Ruby 4.0 -> 4.1): updates devbox.json and
-# devbox.lock, and bumps the files that pin it, in one pull request. The
+# devbox.lock, bumps the files that pin it and runs its `generate` command, in
+# one pull request. The
 # pull request closes the issue the sync workflow opened about the release.
 #
 # The caller grants contents and pull-requests write, and issues read. Pass a

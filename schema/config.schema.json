@@ -42,6 +42,25 @@
             "type": "string",
             "description": "Command to run after pulling an update, shown in pull requests, e.g. \"bundle install\"."
           },
+          "generate": {
+            "type": "object",
+            "description": "A command whose output depends on the package's version, such as a code generator. The workflows run it with the new version and commit what it writes to paths in the same pull request.",
+            "required": ["run", "paths"],
+            "additionalProperties": false,
+            "properties": {
+              "run": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "Command to run with bash from the project root, e.g. \"devbox run -- sqlc generate\"."
+              },
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^[^-:/\\s]" },
+                "description": "Files or folders the command writes, relative to the project root. Nothing else it changes is committed."
+              }
+            }
+          },
           "files": {
             "type": "array",
             "description": "Other files that pin the version.",

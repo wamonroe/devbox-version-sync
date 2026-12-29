@@ -48,6 +48,7 @@ Each package has an update policy. Releases within it, such as Ruby 4.0.x, becom
 | `group` | Packages with the same group are updated in one pull request, e.g. CLI tools that only `devbox.json` pins. |
 | `checks` | What must exist before moving to a version. Until it does, the sync workflow waits and the upgrade workflow fails. `{version}` is replaced with the version. <br>`docker:IMAGE`: the image is published.<br>`url:URL`: the URL responds.<br>`setup-ruby`: `ruby/setup-ruby@v1` can install that Ruby, so CI using it won't break. |
 | `after_update` | Command to run after pulling the change, listed in pull requests. |
+| `generate` | A command whose output depends on the package's version, such as a code generator. See [Generated files](#generated-files). |
 | `files[]` | Other files that pin the version. `path`, the file; `match`, a Perl regex matching exactly one line, whose first capture group is the version; `replace`, the replacement for the matched text, with `{version}`; `parts` (optional), to pin only the first N parts (`1` for `FROM node:24-slim`). |
 
 ### Update policies
@@ -62,6 +63,22 @@ A policy says how many leading version parts automatic updates keep fixed:
 | `none` | everything | nothing automatic | nothing automatic |
 
 The parts are counted by position, so pick by what the project's releases mean, not their names. Ruby and Go ship significant changes in x.y releases, so they want `patch`. PostgreSQL versions have two parts and 18.7 is its patch release, so it wants `minor`. `check` rejects a policy that would never update.
+
+### Generated files
+
+Some tools write files that belong with their version: sqlc puts its version in the code it generates, so CI that checks the code is current fails on a bump that only moves the pin. `generate` runs the tool with the new version and commits the result in the same pull request:
+
+```json
+{
+  "package": "sqlc",
+  "auto": "minor",
+  "generate": { "run": "devbox run -- sqlc generate", "paths": ["internal/store"] }
+}
+```
+
+`run` runs with bash from the project root, after every package in the group has moved. Start it with `devbox run --` to use the project's new versions; the workflow's shell doesn't have them on its `PATH`. `paths` lists the files or folders it writes, and nothing else it changes is committed, including anything it does to `devbox.json` and `devbox.lock`. If the command fails, so does the run, and the pull request isn't opened or updated.
+
+Use `after_update` instead for things people do on their own machines, like restarting a database.
 
 ### Prereleases
 
@@ -79,7 +96,7 @@ The policy has to fit how `devbox.json` pins the package. `devbox.json` can list
 
 **Sync** (`.github/workflows/sync.yml`, run weekly) opens one pull request per package or group, on the branch `devbox-version-sync/<package or group>`. For each release beyond a package's policy, it opens or updates an issue (labelled `devbox-version-upgrade`), adds a callout to the pull request and notes it in the run summary. It closes the issue once nothing is beyond the policy.
 
-Each group always uses the same branch, so a run updates the group's open pull request in place (force-pushing a rebuilt branch) instead of opening another. While a run works on it, a notice at the top of the pull request asks people not to merge or push to it; the run removes the notice when it's done, whatever the outcome. Commits pushed to the branch by hand are lost if a run rebuilds it, so merge soon after pushing one (an sqlc bump's regenerated code, say). If a run finds every package in a group already current, because someone updated them by hand, it closes the group's pull request with a comment saying so. A package waiting on a check keeps its pull request open.
+Each group always uses the same branch, so a run updates the group's open pull request in place (force-pushing a rebuilt branch) instead of opening another. While a run works on it, a notice at the top of the pull request asks people not to merge or push to it; the run removes the notice when it's done, whatever the outcome. Commits pushed to the branch by hand are lost if a run rebuilds it, so merge soon after pushing one. For files a tool regenerates, use [`generate`](#generated-files), which every rebuild runs again. If a run finds every package in a group already current, because someone updated them by hand, it closes the group's pull request with a comment saying so. A package waiting on a check keeps its pull request open.
 
 Merging one sync pull request changes `devbox.lock` under the others, which can make them conflict. To rebuild one on the new default branch, comment on it:
 

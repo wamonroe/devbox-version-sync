@@ -554,6 +554,101 @@ EOF
   grep -qx '    "ruby":   "4.0",' devbox.json
 }
 
+# --- generate -------------------------------------------------------------------------
+
+# generate PACKAGE RUN PATH... : sets the package's generate command.
+generate() {
+  local pkg=$1 command=$2 tmp=$BATS_TEST_TMPDIR/config.json
+  shift 2
+  jq --arg p "$pkg" --arg r "$command" \
+    '(.tools[] | select(.package == $p)).generate = {run: $r, paths: $ARGS.positional}' \
+    .github/devbox-version-sync.json --args "$@" >"$tmp"
+  mv "$tmp" .github/devbox-version-sync.json
+}
+
+@test "update runs generate with the new version and adds its paths" {
+  go_project
+  generate sqlc 'echo noise; mkdir -p store; jq -r ".packages.sqlc" devbox.json >store/version' store
+  devbox-version-sync update sqlc 2>/dev/null >result.json
+  [ "$(cat store/version)" = "1.32.0" ]
+  [ "$(jq -c '.[0].paths' result.json)" = '["devbox.json","devbox.lock","store"]' ]
+  run devbox-version-sync describe bump result.json
+  [ "$(jq -r .paths <<<"$output")" = $'devbox.json\ndevbox.lock\nstore' ]
+  [[ $(jq -r .body <<<"$output") == *'Includes the output of `echo noise;'*'run with the new version.'* ]]
+}
+
+@test "update runs a group's shared generate command once, after every package moved" {
+  go_project
+  command='jq -r "[.packages.goose, .packages.sqlc] | join(\" \")" devbox.json >>out'
+  generate goose "$command" out
+  generate sqlc "$command" out
+  devbox-version-sync update goose sqlc
+  [ "$(cat out)" = "3.29.1 1.32.0" ]
+}
+
+@test "update doesn't run generate when nothing changed" {
+  go_project
+  devbox-version-sync update sqlc
+  generate sqlc 'touch out' out
+  run devbox-version-sync update sqlc
+  [ "$status" -eq 0 ]
+  [ ! -e out ]
+}
+
+@test "update fails without a result when generate fails" {
+  go_project
+  generate sqlc 'touch out; false; true' out
+  run bash -c 'devbox-version-sync update sqlc 2>err'
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+  grep -q "sqlc: 'touch out; false; true' failed" err
+}
+
+@test "update fails when generate doesn't write its paths" {
+  go_project
+  generate sqlc 'touch out' out missing
+  run devbox-version-sync update sqlc
+  [ "$status" -eq 1 ]
+  [[ $output == *"there's no missing"* ]]
+}
+
+@test "update drops what generate does to devbox.json and devbox.lock" {
+  go_project
+  generate sqlc 'touch out; echo >>devbox.json; echo >>devbox.lock; cp devbox.lock changed' out
+  devbox-version-sync update sqlc
+  [ "$(jq -r '.packages["sqlc@1.32.0"].version' devbox.lock)" = "1.32.0" ]
+  run cmp -s devbox.lock changed
+  [ "$status" -eq 1 ]
+  [ -n "$(tail -n 1 devbox.json)" ]
+}
+
+@test "upgrade runs generate" {
+  go_project
+  available sqlc 2.0.0
+  generate sqlc 'jq -r .packages.sqlc devbox.json >out' out
+  devbox-version-sync upgrade sqlc 2>/dev/null >result.json
+  [ "$(cat out)" = "2.0.0" ]
+  [ "$(jq -c '.[0].paths' result.json)" = '["devbox.json","devbox.lock","out"]' ]
+}
+
+@test "check rejects a bad generate" {
+  go_project
+  generate sqlc 'sqlc generate'
+  run devbox-version-sync check
+  [ "$status" -eq 1 ]
+  [[ $output == *'sqlc: generate needs "paths"'* ]]
+  generate sqlc 'sqlc generate' ../store
+  run devbox-version-sync check
+  [ "$status" -eq 1 ]
+  generate sqlc ' ' internal/store
+  run devbox-version-sync check
+  [ "$status" -eq 1 ]
+  [[ $output == *'sqlc: generate needs "run"'* ]]
+  generate sqlc 'sqlc generate' internal/store
+  run devbox-version-sync check
+  [ "$status" -eq 0 ]
+}
+
 # --- describe -------------------------------------------------------------------------
 
 @test "describe titles a single bump and lists follow-up commands" {
