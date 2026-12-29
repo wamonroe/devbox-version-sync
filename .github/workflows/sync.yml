@@ -2,7 +2,8 @@ name: Devbox Version Sync
 
 # Reusable workflow. Moves each package in the caller's config to the newest
 # version Devbox offers within its update policy, and bumps the files that pin
-# it, in one pull request per package or group. If Devbox has nothing newer, or
+# it, in one pull request per package or group, with the output of any
+# `generate` command (a failing one fails the run). If Devbox has nothing newer, or
 # a check (such as a Docker image) isn't ready yet, it does nothing and the
 # next run checks again.
 #

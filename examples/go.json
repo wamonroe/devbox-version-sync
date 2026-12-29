@@ -15,7 +15,11 @@
     { "name": "PostgreSQL", "package": "postgresql", "auto": "minor" },
     { "name": "Node.js", "package": "nodejs", "auto": "minor", "majors": "even" },
     { "package": "goose", "auto": "minor", "group": "tools" },
-    { "package": "sqlc", "auto": "minor", "group": "tools" },
+    {
+      "package": "sqlc",
+      "auto": "minor",
+      "generate": { "run": "devbox run -- sqlc generate", "paths": ["internal/store"] }
+    },
     { "package": "squawk", "auto": "minor", "group": "tools" },
     { "package": "mailcatcher", "auto": "minor", "group": "tools" }
   ]
